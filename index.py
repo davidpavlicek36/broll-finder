@@ -17,8 +17,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 from PIL import Image
 
-from common import (FOOTAGE, MODEL, OUTPUT, SETTINGS, VIDEOS, detect_type, identity, list_videos,
-                    load_index, load_json, probe, save_json, timecode)
+from common import (FOOTAGE, MODEL, OUTPUT, SETTINGS, VIDEOS, detect_type, identity, list_media,
+                    is_picture, load_index, load_json, open_picture, probe, save_json, timecode)
 
 FPS = SETTINGS["fps"]
 
@@ -178,12 +178,12 @@ def ocr(path):
 
 
 def choose_excerpts(files, minutes, per_file=180.0):
-    """Alternate screen and real footage until the time budget is used up."""
+    """Alternate screen and real footage until the time budget is used up. Pictures are always included."""
     queues = {k: [f for f in files if f["type"] == k] for k in ("screen", "real")}
     # Vary the picks, but the same way every time.
     for q in queues.values():
         random.Random(1).shuffle(q)
-    left, chosen, used = minutes * 60, [], {"screen": 0.0, "real": 0.0}
+    left, chosen, used = minutes * 60, [f for f in files if f["type"] == "picture"], {"screen": 0.0, "real": 0.0}
     while left > 5 and any(queues.values()):
         k = min((k for k in queues if queues[k]), key=lambda k: used[k])
         f = queues[k].pop()
@@ -202,6 +202,17 @@ def process(f):
     folder.mkdir(parents=True)
     a, b = f["window"]
     began = time.time()
+    if f["type"] == "picture":
+        img = open_picture(f["path"])
+        f["info"].update(width=img.width, height=img.height)
+        img = img.convert("RGBA")
+        img.thumbnail((SETTINGS["picture"]["width"],) * 2)
+        flat = Image.new("RGB", img.size, "white")
+        flat.paste(img, mask=img.getchannel("A"))
+        flat.save(folder / "0000.jpg", quality=88)
+        still = {"file": "0000.jpg", "t": 0.0, "segment": [0.0, 0.0], "motion": 0.0, "active": False,
+                 "text": ocr(folder / "0000.jpg")}
+        return folder, [still], np.zeros(0, bool), {}, time.time() - began
     stills, change, active, drops = analyse(f["path"], f["info"], f["type"], a, b - a, folder)
     np.savez_compressed(folder / "timeline.npz", change=change, active=active)
     if f["type"] == "screen":
@@ -215,6 +226,8 @@ def show_skipped():
     from search import contact_sheet
     spots = []
     for m in load_index():
+        if m["type"] == "picture":
+            continue
         idle = np.flatnonzero(~np.load(m["dir"] / "timeline.npz")["active"])
         spots += [(m, m["window"][0] + n / FPS) for n in idle]
     if not spots:
@@ -239,23 +252,26 @@ def main():
         return show_skipped()
 
     began = time.time()
-    videos = list_videos()
+    videos = list_media()
     if not videos:
-        return print(f"No videos in {FOOTAGE}")
+        return print(f"No videos or pictures in {FOOTAGE}")
 
     def describe(p):
         try:
-            info = probe(p)
+            info = {"duration": 0.0} if is_picture(p) else probe(p)
             return {"path": p, "info": info, "type": detect_type(p, info), "identity": identity(p),
                     "window": [0.0, round(info["duration"], 2)]}
         except RuntimeError as e:
             print(f"  ! skipped: {e}")
 
     with ThreadPoolExecutor(4) as pool:
-        files = [f for f in pool.map(describe, videos) if f and f["info"]["duration"] > 0]
+        files = [f for f in pool.map(describe, videos) if f and (f["type"] == "picture" or f["info"]["duration"] > 0)]
     if args.list:
         for f in files:
             i = f["info"]
+            if f["type"] == "picture":
+                print(f"picture {f['path'].relative_to(FOOTAGE)}")
+                continue
             print(f"{f['type']:6} {timecode(i['duration'])}  {i['width']}x{i['height']} {i['codec']:5} "
                   f"{i['avg_fps']:6.2f} fps  {i['transfer'] or '-':13} {f['path'].relative_to(FOOTAGE)}")
         return print(f"{len(files)} files, {sum(f['info']['duration'] for f in files) / 60:.1f} min")
@@ -268,7 +284,7 @@ def main():
         f["key"] = hashlib.sha1(stamp.encode()).hexdigest()[:16]
         if not (VIDEOS / f["key"] / "meta.json").exists():
             todo.append(f)
-    print(f"{len(files)} videos, {len(files) - len(todo)} already indexed, {len(todo)} to do")
+    print(f"{len(files)} files, {len(files) - len(todo)} already indexed, {len(todo)} to do")
 
     if todo:
         embedder = Embedder()
@@ -291,6 +307,8 @@ def main():
                 final = VIDEOS / f["key"]
                 shutil.rmtree(final, ignore_errors=True)
                 folder.rename(final)
+                if f["type"] == "picture":
+                    continue
                 print(f"  {f['path'].name}: {len(stills)} stills from {len(active) / FPS:.0f}s ({took:.0f}s)", flush=True)
 
     print()
@@ -304,6 +322,7 @@ def main():
         drops = {k: sum(m["drops"][k] for m in ms) for k in ms[0]["drops"]}
         print(f"{kind:6} {len(ms)} videos, {total / 60:.1f} min, {1 - act / max(total, 1):.0%} downtime, "
               f"{sum(len(m['stills']) for m in ms)} stills kept, dropped: {drops}")
+    print(f"pictures: {sum(m['type'] == 'picture' for m in metas)}")
     print(f"Took {time.time() - began:.0f}s")
 
 

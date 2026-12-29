@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -19,6 +20,7 @@ MISSING_SEEN = CACHE / "missing_seen.json"
 
 MODEL = "google/siglip2-base-patch16-384"
 EXTENSIONS = {".mp4", ".mov", ".mkv", ".m4v", ".mts", ".m2ts", ".webm", ".avi"}
+PICTURES = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".avif", ".tif", ".tiff"}
 
 # Changing anything in here re-indexes the footage.
 SETTINGS = {
@@ -41,6 +43,7 @@ SETTINGS = {
         "gap": 3.0,
         "min_sharpness": 12.0,
     },
+    "picture": {"width": 1920},
 }
 
 
@@ -73,7 +76,7 @@ def split_sentences(text):
     for m in SENTENCE_END.finditer(text):
         piece = text[start:m.end()]
         tail = piece.rstrip()
-        if re.match(r"\s+[a-z]", text[m.end():]):  # "and... one, two" is one sentence
+        if re.match(r"\s+[a-z]", text[m.end():]):  # "well... maybe" is one sentence
             continue
         if ABBREVIATION.search(tail) and not re.search(r"\bI\.$", tail) and m.end() < len(text.rstrip()):
             continue
@@ -154,23 +157,46 @@ def marked_sentences(blocks):
 
 
 def wanted_type(comment):
-    """'screen' or 'real' if the comment asks for it, else None."""
+    """'screen', 'real' or 'picture' if the comment asks for it, else None."""
     c = comment.lower()
     if re.search(r"screen[\s-]*(cap|rec|cast|shot|grab)", c):
         return "screen"
     if re.search(r"real[\s-]*(world|life|video|footage)", c):
         return "real"
+    if re.search(r"\b(picture|photo|still image|image)s?\b", c):
+        return "picture"
     return None
 
 
-# --- video files -----------------------------------------------------------
+# --- video and picture files -----------------------------------------------------------
 
-def list_videos():
+def is_picture(path):
+    return path.suffix.lower() in PICTURES
+
+
+def open_picture(path):
+    """Upright picture. macOS decodes the formats Pillow can't, such as iPhone HEIC."""
+    from PIL import Image, ImageOps
+    try:
+        img = Image.open(path)
+        img.load()
+    except OSError:
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "picture.png"
+            r = subprocess.run(["sips", "-s", "format", "png", str(path), "--out", str(png)], capture_output=True, text=True)
+            if r.returncode or not png.exists():
+                raise RuntimeError(f"could not open {path.name}")
+            img = Image.open(png)
+            img.load()
+    return ImageOps.exif_transpose(img)
+
+
+def list_media():
     found = []
     for folder, dirs, files in os.walk(FOOTAGE, followlinks=True):
         dirs[:] = [d for d in dirs if not d.startswith(".")]
         for f in files:
-            if not f.startswith(".") and Path(f).suffix.lower() in EXTENSIONS:
+            if not f.startswith(".") and Path(f).suffix.lower() in EXTENSIONS | PICTURES:
                 found.append(Path(folder) / f)
     return sorted(found)
 
@@ -213,6 +239,8 @@ def probe(path):
 
 
 def detect_type(path, info):
+    if is_picture(path):
+        return "picture"
     parts = [p.lower() for p in path.relative_to(FOOTAGE).parts[:-1]]
     if "screen" in parts:
         return "screen"
@@ -230,8 +258,8 @@ def detect_type(path, info):
 
 
 def load_index():
-    """Index entries for videos still in footage/. A full entry beats a test excerpt."""
-    current = {identity(p): p for p in list_videos()}
+    """Index entries for files still in footage/. A full entry beats a test excerpt."""
+    current = {identity(p): p for p in list_media()}
     best = {}
     for meta in VIDEOS.glob("*/meta.json"):
         m = load_json(meta)

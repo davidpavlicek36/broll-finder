@@ -10,10 +10,10 @@ Finds B-roll for the sentences the user marked in `script.md`. See README.md for
 ## Workflow
 1. `index.py` (only new files are processed).
 2. `search.py --list`. For each sentence that needs shot ideas, add to `cache/queries.json`:
-   `"<id>": {"ideas": [3-5 concrete visible things], "keywords": [words likely on screen], "type": "screen|real|any", "film": "what to film if nothing fits"}`
+   `"<id>": {"ideas": [3-5 concrete visible things], "keywords": [words likely on screen], "type": "screen|real|picture|any", "film": "what to film if nothing fits"}`
    Follow the comment; otherwise infer from the sentence and the surrounding script. Keep entries of other sentences.
 3. `search.py`, then view one sheet per sentence. View only sheets that changed.
-4. `export.py --check 1:3,7,1 2:4` and view the strips to confirm the action works and find in/out points.
+4. `export.py --check 1:3,7,1 2:4` and view the strips to confirm the action works and find in/out points. Pictures need no check unless details are too small to judge.
 5. Write `cache/picks.json` (format in `export.py`). Best first, at most 3, no shot reused. If a search changed the candidates, remove the old entry first.
 6. `export.py`, then summarise verdicts and link `output/results.html`.
 

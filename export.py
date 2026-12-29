@@ -6,12 +6,14 @@
 Picks live in cache/picks.json:
   {"<id>": {"verdict": "good" | "weak" | "none", "note": "...", "film": "what to film",
             "picks": [{"candidate": 3, "in": 190.0, "out": 196.0, "reason": "...", "weak": false}]}}
+Pictures need no "in" and "out".
 """
 import argparse
 import html
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -19,12 +21,14 @@ from urllib.parse import quote
 
 from PIL import Image
 
-from common import (CACHE, CANDIDATES, MISSING_SEEN, OUTPUT, PICKS, QUERIES, ROOT, identity, list_videos,
-                    load_index, load_json, marked_sentences, parse_script, probe, save_json, timecode)
+from common import (CACHE, CANDIDATES, MISSING_SEEN, OUTPUT, PICKS, QUERIES, ROOT, identity, list_media,
+                    load_index, load_json, marked_sentences, open_picture, parse_script, probe, save_json, timecode)
 
-CLIPS = OUTPUT / "clips"
-MANIFEST = CACHE / "exported.json"
-HANDLE = 2.0
+CLIP_SECONDS = 30  # wanted clip length; shorter if the source is shorter or another pick is close by
+HANDLE = 2.0       # extra footage on each side that is always kept
+# One folder per length, so clips already used in an edit are never replaced.
+CLIPS = OUTPUT / f"clips_{CLIP_SECONDS}s"
+MANIFEST = CACHE / f"exported_{CLIP_SECONDS}s.json"
 RATES = [("24000/1001", 23.976), ("24", 24), ("25", 25), ("30000/1001", 29.97), ("30", 30),
          ("50", 50), ("60000/1001", 59.94), ("60", 60), ("100", 100), ("120000/1001", 119.88), ("120", 120)]
 
@@ -42,14 +46,25 @@ def check(specs):
         for n in map(int, picks.split(",")):
             c = next(c for c in cands[s["id"]]["candidates"] if c["n"] == n)
             m = videos[c["identity"]]
+            if m["type"] == "picture":
+                jobs += [(m, None, n)] + [None] * 4
+                continue
             end = m["info"]["duration"]
             jobs += [(m, min(max(0, c["t"] + off), max(0, end - 0.6)), n) for off in (-3, -1.5, 0, 1.5, 3)]
+
+        def cell(job):
+            if job is None:
+                return None
+            m, t, n = job
+            if t is None:
+                return Image.open(m["dir"] / m["stills"][0]["file"]), f"#{n}  picture"
+            return Image.fromarray(next(read_frames(m["path"], m["info"], 640, t, 0.6))), f"#{n}  {t:.1f}s"
+
         with ThreadPoolExecutor(4) as pool:
-            frames = list(pool.map(lambda j: Image.fromarray(next(read_frames(j[0]["path"], j[0]["info"], 640, j[1], 0.6))), jobs))
+            cells = list(pool.map(cell, jobs))
         rows = len(jobs) // 5
         out = OUTPUT / "checks" / f"{s['number']:02d}_{s['id']}.jpg"
-        contact_sheet([(f, f"#{n}  {t:.1f}s") for f, (_, t, n) in zip(frames, jobs)], out,
-                      cols=5, rows=rows, height=164 * rows, number=False)
+        contact_sheet(cells, out, cols=5, rows=rows, height=164 * rows, number=False)
         print(out)
 
 
@@ -80,6 +95,31 @@ def cut(job):
     tmp.replace(dest)
 
 
+def export_picture(src, dest):
+    """Copy ordinary upright pictures; convert the rest to something Resolve opens."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        img = open_picture(src)
+        with Image.open(src) if dest.suffix == src.suffix.lower() else img as original:
+            upright = original.getexif().get(0x0112, 1) == 1
+        if dest.suffix == src.suffix.lower() and upright:
+            shutil.copyfile(src, dest)
+        elif dest.suffix == ".png":
+            img.save(dest, icc_profile=img.info.get("icc_profile"))
+        else:
+            img.convert("RGB").save(dest, quality=97, subsampling=0, icc_profile=img.info.get("icc_profile"))
+    except (OSError, RuntimeError) as e:
+        dest.unlink(missing_ok=True)
+        return f"{dest.name}: {e}"
+
+
+def picture_suffix(path):
+    ext = path.suffix.lower()
+    if ext in (".jpg", ".jpeg", ".png"):
+        return ext
+    return ".jpg" if ext in (".heic", ".heif") else ".png"
+
+
 def slug(text, words=5):
     return "-".join(re.findall(r"[^\W_]+", text.lower().replace("'", "").replace("’", ""))[:words]) or "sentence"
 
@@ -108,13 +148,32 @@ def resolve(marked, picks, cands, videos):
             if m is None:
                 errors.append(f"{s['number']}: {k['name']} is no longer in footage/ or not indexed")
                 continue
-            if not 0 <= k["in"] < k["out"] <= m["info"]["duration"] + 0.05:
+            if m["type"] == "picture":
+                k["in"], k["out"] = 0.0, 1.0  # so reuse is caught below
+            elif not 0 <= k["in"] < k["out"] <= m["info"]["duration"] + 0.05:
                 errors.append(f"{s['number']}: bad in/out for {k['name']}")
             for num, vid, a, b in used:
                 if vid == k["identity"] and k["in"] < b and a < k["out"]:
-                    errors.append(f"{s['number']}: {k['name']} {k['in']}-{k['out']}s is already used by sentence {num}")
+                    where = "" if m["type"] == "picture" else f" {k['in']}-{k['out']}s"
+                    errors.append(f"{s['number']}: {k['name']}{where} is already used by sentence {num}")
             used.append((s["number"], k["identity"], k["in"], k["out"]))
     return errors
+
+
+def clip_range(k, duration, others):
+    """Grow a pick to CLIP_SECONDS, sharing the gap with neighbouring picks from the same video."""
+    a, b = k["in"], k["out"]
+    first = max(0.0, a - HANDLE)
+    last = min(duration, b + HANDLE)
+    low = min(first, max([0.0] + [(o["out"] + a) / 2 for o in others if o["out"] <= a]))
+    high = max(last, min([duration] + [(b + o["in"]) / 2 for o in others if o["in"] >= b]))
+    extra = max(0.0, CLIP_SECONDS - (b - a))
+    start, end = a - extra / 2, b + extra / 2
+    if start < low:
+        start, end = low, end + low - start
+    if end > high:
+        start, end = max(low, start - (end - high)), high
+    return round(min(start, first), 3), round(max(end, last), 3)
 
 
 def export():
@@ -128,13 +187,18 @@ def export():
     save_json(PICKS, picks)
 
     old, manifest, jobs = load_json(MANIFEST, {}), {}, []
+    all_picks = [k for s in marked for k in picks.get(s["id"], {}).get("picks", [])]
     for s in marked:
         for rank, k in enumerate(picks.get(s["id"], {}).get("picks", []), 1):
             m = videos[k["identity"]]
-            a, b = max(0.0, k["in"] - HANDLE), min(m["info"]["duration"], k["out"] + HANDLE)
+            picture = m["type"] == "picture"
+            a, b = (0, 0) if picture else clip_range(
+                k, m["info"]["duration"], [o for o in all_picks if o is not k and o["identity"] == k["identity"]])
+            k["starts_at"] = round(k["in"] - a, 1)
             stem = re.sub(r"[^\w-]+", "_", m["path"].stem)[:40]
             num = f"{s['number']:02d}"
-            rel = f"{num}_{slug(s['text'])}/{num}_{rank}_{stem}_{timecode(k['in'], '-')}.mov"
+            rel = f"{num}_{slug(s['text'])}/{num}_{rank}_{stem}" + (
+                picture_suffix(m["path"]) if picture else f"_{timecode(k['in'], '-')}.mov")
             k["clip"] = rel
             manifest[rel] = [k["identity"], a, b]
             if old.get(rel) != manifest[rel] or not (CLIPS / rel).exists():
@@ -147,7 +211,7 @@ def export():
         except OSError:
             pass
     with ThreadPoolExecutor(2) as pool:
-        failed = [e for e in pool.map(cut, jobs) if e]
+        failed = [e for e in pool.map(lambda j: export_picture(j[0], j[5]) if j[2] == "picture" else cut(j), jobs) if e]
     for rel in list(manifest):
         if not (CLIPS / rel).exists():
             del manifest[rel]
@@ -157,11 +221,11 @@ def export():
     seen = load_json(MISSING_SEEN, {})
     for s in marked:
         if s["status"] == "missing" and s["id"] in picks:
-            seen[s["id"]] = sorted({*seen.get(s["id"], []), *(identity(p) for p in list_videos() if identity(p) in videos)})
+            seen[s["id"]] = sorted({*seen.get(s["id"], []), *(identity(p) for p in list_media() if identity(p) in videos)})
     save_json(MISSING_SEEN, seen)
 
     write_page(blocks, picks, load_json(QUERIES, {}))
-    print(f"{len(jobs) - len(failed)} clips cut, {len(manifest)} in total\n{CLIPS}\n{OUTPUT / 'results.html'}")
+    print(f"{len(jobs) - len(failed)} clips and pictures exported, {len(manifest)} in total\n{CLIPS}\n{OUTPUT / 'results.html'}")
     if failed:
         sys.exit("Failed:\n  " + "\n  ".join(failed))
 
@@ -177,7 +241,7 @@ h1{font-size:26px}h2{font-size:20px;margin:48px 0 12px}h3{font-size:18px;line-he
 .script a{text-decoration-color:var(--c)}.verdict{color:var(--c);font-weight:600}
 section{border-top:1px solid var(--line);padding:24px 0}p{margin:6px 0;max-width:48em}.dim{color:var(--dim);font-size:14px}
 .shots{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:20px;margin-top:16px}.shots>div{max-width:480px;min-width:0}
-video{width:100%;aspect-ratio:16/9;background:#000;display:block}.file{overflow-wrap:anywhere}
+video,img{width:100%;aspect-ratio:16/9;background:#000;display:block;object-fit:contain}.file{overflow-wrap:anywhere}
 """
 
 
@@ -220,9 +284,12 @@ def write_page(blocks, picks, queries):
             for rank, k in enumerate(p.get("picks", []), 1):
                 poster = quote(os.path.relpath(ROOT / k["still"], OUTPUT))
                 weak = ' <span class="verdict weak">Weak</span>' if k.get("weak") or st == "weak" else ""
-                out.append(f'<div><video controls muted preload="none" poster="{poster}" src="clips/{quote(k["clip"])}"></video>'
+                media, when = (f'<img loading="lazy" alt="" src="{poster}">', "Picture") if k["type"] == "picture" else (
+                    f'<video controls muted preload="none" poster="{poster}" src="{CLIPS.name}/{quote(k["clip"])}#t={k["starts_at"]}"></video>',
+                    f'{timecode(k["in"])} to {timecode(k["out"])} in the source<br>Best moment starts {k["starts_at"]:.0f} s into the clip')
+                out.append(f'<div>{media}'
                            f'<p><b>{rank}.</b> {e(k["reason"])}{weak}</p><p class="dim file">{e(k["name"])}<br>'
-                           f'{timecode(k["in"])} to {timecode(k["out"])}</p></div>')
+                           f'{when}</p></div>')
             out.append("</div></section>")
             body.append("".join(out))
     page = (f'<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'

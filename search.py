@@ -4,7 +4,7 @@
   python search.py           search and write output/sheets/
 
 Shot ideas live in cache/queries.json:
-  {"<id>": {"ideas": ["..."], "keywords": ["on-screen words"], "type": "screen" | "real" | "any"}}
+  {"<id>": {"ideas": ["..."], "keywords": ["on-screen words"], "type": "screen" | "real" | "picture" | "any"}}
 """
 import argparse
 import hashlib
@@ -14,7 +14,7 @@ import re
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from common import (CANDIDATES, MISSING_SEEN, OUTPUT, QUERIES, identity, list_videos, load_index, load_json,
+from common import (CANDIDATES, MISSING_SEEN, OUTPUT, QUERIES, identity, list_media, load_index, load_json,
                     marked_sentences, parse_script, save_json, timecode, wanted_type)
 
 SHEETS = OUTPUT / "sheets"
@@ -28,12 +28,15 @@ def font(size):
 
 
 def contact_sheet(cells, out, cols=3, rows=3, width=1456, height=819, number=True):
-    """cells: list of (PIL image, label)."""
+    """cells: list of (PIL image, label), or None for an empty cell."""
     cw, ch = width // cols, height // rows
     sheet = Image.new("RGB", (width, height), "black")
     d = ImageDraw.Draw(sheet)
     small, big = font(15), font(30)
-    for i, (img, label) in enumerate(cells):
+    for i, cell in enumerate(cells):
+        if cell is None:
+            continue
+        img, label = cell
         x, y = i % cols * cw, i // cols * ch
         img = img.copy()
         img.thumbnail((cw - 4, ch - 4))
@@ -48,9 +51,9 @@ def contact_sheet(cells, out, cols=3, rows=3, width=1456, height=819, number=Tru
 
 
 def seen_for_missing(sentences):
-    """Videos already ruled out per [MISSING] sentence. The first time, that is everything here now."""
+    """Files already ruled out per [MISSING] sentence. The first time, that is everything here now."""
     seen = load_json(MISSING_SEEN, {})
-    now = [identity(p) for p in list_videos()]
+    now = [identity(p) for p in list_media()]
     for s in sentences:
         if s["status"] == "missing" and s["id"] not in seen:
             seen[s["id"]] = now
@@ -136,10 +139,11 @@ def main():
             embedder = Embedder()
         sims = emb @ embedder.texts([f"This is a photo of {i}." for i in q["ideas"]]).T
         image = np.zeros(len(stills))
-        for k in ("screen", "real"):  # compare like with like
+        for k in ("screen", "real", "picture"):  # compare like with like, if there is enough of it
             idx = np.flatnonzero(types == k)
             if len(idx):
-                z = (sims[idx] - sims[idx].mean(0)) / np.maximum(sims[idx].std(0), 0.01)
+                base = sims[idx] if len(idx) >= 20 else sims
+                z = (sims[idx] - base.mean(0)) / np.maximum(base.std(0), 0.01)
                 image[idx] = 0.7 * z.max(1) + 0.3 * z.mean(1)
         words = keyword_scores(texts, q.get("keywords", []))
         total = image + 2.0 * words
@@ -160,7 +164,7 @@ def main():
         for n, i in enumerate(chosen, 1):
             st = stills[i]
             m = st["video"]
-            cells.append((Image.open(m["dir"] / st["file"]), f"{m['path'].name[:34]}  {timecode(st['t'])}  {st['type']}"))
+            cells.append((Image.open(m["dir"] / st["file"]), f"{m['path'].name[:34]}  " + ("picture" if st["type"] == "picture" else f"{timecode(st['t'])}  {st['type']}")))
             cands.append({"n": n, "identity": m["identity"], "name": m["path"].name, "type": st["type"], "t": st["t"],
                           "segment": st["segment"], "motion": round(float(motion[i]), 2),
                           "similarity": round(float(sims[i].max()), 3), "words": round(float(words[i]), 2),
@@ -169,8 +173,10 @@ def main():
         results[s["id"]] = {"stamp": stamp, "candidates": cands}
         print(f"{s['number']:>2} {sheet}")
         for c in cands:
-            print(f"     {c['n']} {c['name'][:40]} {c['t']:.1f}s active {c['segment'][0]:.0f}-{c['segment'][1]:.0f}s "
-                  f"motion {c['motion']} sim {c['similarity']} words {c['words']}")
+            where = "picture" if c["type"] == "picture" else (
+                f"{c['t']:.1f}s active {c['segment'][0]:.0f}-{c['segment'][1]:.0f}s motion {c['motion']}")
+            print(f"     {c['n']} {c['name'][:40]} {where} "
+                  f"sim {c['similarity']} words {c['words']}")
     save_json(CANDIDATES, results)
 
 

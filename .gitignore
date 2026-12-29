@@ -1,0 +1,6 @@
+footage/
+cache/
+output/
+.venv/
+__pycache__/
+.DS_Store

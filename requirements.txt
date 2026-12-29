@@ -1,0 +1,7 @@
+torch
+transformers
+numpy
+pillow
+ocrmac
+sentencepiece
+protobuf

@@ -35,6 +35,8 @@ If a sentence needs several shots, put a marker in front of each part:
 In the morning [B] I made coffee, [B] and then I went for a run.
 ```
 
+To search every sentence, put `[ALL]` on its own line anywhere in the script. Your other markers and comments still count, and `[SKIP]` in front of a sentence leaves it out. Notes in brackets such as `[MUSIC]` are left out by themselves. Clips go to `output/clips_30s_all/`. This uses far more of your Claude plan than marking only the sentences that need it.
+
 "Screen capture", "real world" or "picture" in a comment limits the search to that type. Without one, everything is searched.
 
 ## Results

@@ -29,6 +29,9 @@ HANDLE = 2.0       # extra footage on each side that is always kept
 # One folder per length, so clips already used in an edit are never replaced.
 CLIPS = OUTPUT / f"clips_{CLIP_SECONDS}s"
 MANIFEST = CACHE / f"exported_{CLIP_SECONDS}s.json"
+# [ALL] numbers the sentences differently, so it gets its own folder too.
+CLIPS_ALL = OUTPUT / f"clips_{CLIP_SECONDS}s_all"
+MANIFEST_ALL = CACHE / f"exported_{CLIP_SECONDS}s_all.json"
 RATES = [("24000/1001", 23.976), ("24", 24), ("25", 25), ("30000/1001", 29.97), ("30", 30),
          ("50", 50), ("60000/1001", 59.94), ("60", 60), ("100", 100), ("120000/1001", 119.88), ("120", 120)]
 
@@ -176,6 +179,17 @@ def clip_range(k, duration, others):
     return round(min(start, first), 3), round(max(end, last), 3)
 
 
+def reuse(job, spec):
+    """Copy a clip that was already cut the same way for the other folder (marked only or [ALL])."""
+    for folder, manifest in ((CLIPS, MANIFEST), (CLIPS_ALL, MANIFEST_ALL)):
+        for rel, old in load_json(manifest, {}).items():
+            if old == spec and rel.endswith(".mov") and (folder / rel).exists():
+                job[5].parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(folder / rel, job[5])
+                return True
+    return False
+
+
 def export():
     blocks, _ = parse_script()
     marked = marked_sentences(blocks)
@@ -186,7 +200,8 @@ def export():
         sys.exit("Fix cache/picks.json:\n  " + "\n  ".join(errors))
     save_json(PICKS, picks)
 
-    old, manifest, jobs = load_json(MANIFEST, {}), {}, []
+    clips, manifest_file = (CLIPS_ALL, MANIFEST_ALL) if any(s["auto"] for s in marked) else (CLIPS, MANIFEST)
+    old, manifest, jobs = load_json(manifest_file, {}), {}, []
     all_picks = [k for s in marked for k in picks.get(s["id"], {}).get("picks", [])]
     for s in marked:
         for rank, k in enumerate(picks.get(s["id"], {}).get("picks", []), 1):
@@ -196,26 +211,28 @@ def export():
                 k, m["info"]["duration"], [o for o in all_picks if o is not k and o["identity"] == k["identity"]])
             k["starts_at"] = round(k["in"] - a, 1)
             stem = re.sub(r"[^\w-]+", "_", m["path"].stem)[:40]
-            num = f"{s['number']:02d}"
+            num = s["label"]
             rel = f"{num}_{slug(s['text'])}/{num}_{rank}_{stem}" + (
                 picture_suffix(m["path"]) if picture else f"_{timecode(k['in'], '-')}.mov")
             k["clip"] = rel
             manifest[rel] = [k["identity"], a, b]
-            if old.get(rel) != manifest[rel] or not (CLIPS / rel).exists():
-                jobs.append((m["path"], m["info"], m["type"], a, b, CLIPS / rel))
+            if old.get(rel) != manifest[rel] or not (clips / rel).exists():
+                job = (m["path"], m["info"], m["type"], a, b, clips / rel)
+                if not reuse(job, manifest[rel]):
+                    jobs.append(job)
     # Remove only clips this script made earlier and no longer needs.
     for rel in set(old) - set(manifest):
-        (CLIPS / rel).unlink(missing_ok=True)
+        (clips / rel).unlink(missing_ok=True)
         try:
-            (CLIPS / rel).parent.rmdir()
+            (clips / rel).parent.rmdir()
         except OSError:
             pass
     with ThreadPoolExecutor(2) as pool:
         failed = [e for e in pool.map(lambda j: export_picture(j[0], j[5]) if j[2] == "picture" else cut(j), jobs) if e]
     for rel in list(manifest):
-        if not (CLIPS / rel).exists():
+        if not (clips / rel).exists():
             del manifest[rel]
-    save_json(MANIFEST, manifest)
+    save_json(manifest_file, manifest)
 
     # These [MISSING] sentences have now been checked against the current footage.
     seen = load_json(MISSING_SEEN, {})
@@ -224,8 +241,8 @@ def export():
             seen[s["id"]] = sorted({*seen.get(s["id"], []), *(identity(p) for p in list_media() if identity(p) in videos)})
     save_json(MISSING_SEEN, seen)
 
-    write_page(blocks, picks, load_json(QUERIES, {}))
-    print(f"{len(jobs) - len(failed)} clips and pictures exported, {len(manifest)} in total\n{CLIPS}\n{OUTPUT / 'results.html'}")
+    write_page(blocks, picks, load_json(QUERIES, {}), clips)
+    print(f"{len(jobs) - len(failed)} clips and pictures exported, {len(manifest)} in total\n{clips}\n{OUTPUT / 'results.html'}")
     if failed:
         sys.exit("Failed:\n  " + "\n  ".join(failed))
 
@@ -245,7 +262,7 @@ video,img{width:100%;aspect-ratio:16/9;background:#000;display:block;object-fit:
 """
 
 
-def write_page(blocks, picks, queries):
+def write_page(blocks, picks, queries, clips):
     e = html.escape
 
     def state(s):
@@ -277,7 +294,8 @@ def write_page(blocks, picks, queries):
                 out.append(f'<p class="dim">Searched for: {e("; ".join(q["ideas"]))}{words}</p>')
             if st in ("none", "missing"):
                 tip = p.get("film") or q.get("film") or ""
-                film.append(f'<li><a href="#s{s["number"]}">{e(s["text"])}</a>{" " + e(tip) if tip else ""}</li>')
+                if not s["auto"]:  # only sentences the user marked are a filming to-do
+                    film.append(f'<li><a href="#s{s["number"]}">{e(s["text"])}</a>{" " + e(tip) if tip else ""}</li>')
                 if tip:
                     out.append(f"<p>To film: {e(tip)}</p>")
             out.append('<div class="shots">')
@@ -285,7 +303,7 @@ def write_page(blocks, picks, queries):
                 poster = quote(os.path.relpath(ROOT / k["still"], OUTPUT))
                 weak = ' <span class="verdict weak">Weak</span>' if k.get("weak") or st == "weak" else ""
                 media, when = (f'<img loading="lazy" alt="" src="{poster}">', "Picture") if k["type"] == "picture" else (
-                    f'<video controls muted preload="none" poster="{poster}" src="{CLIPS.name}/{quote(k["clip"])}#t={k["starts_at"]}"></video>',
+                    f'<video controls muted preload="none" poster="{poster}" src="{clips.name}/{quote(k["clip"])}#t={k["starts_at"]}"></video>',
                     f'{timecode(k["in"])} to {timecode(k["out"])} in the source<br>Best moment starts {k["starts_at"]:.0f} s into the clip')
                 out.append(f'<div>{media}'
                            f'<p><b>{rank}.</b> {e(k["reason"])}{weak}</p><p class="dim file">{e(k["name"])}<br>'

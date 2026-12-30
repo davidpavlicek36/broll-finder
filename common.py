@@ -66,7 +66,8 @@ def timecode(seconds, sep=":"):
 
 # --- script.md -------------------------------------------------------------
 
-MARKER = re.compile(r"\[\s*(B|MISSING)\s*(?::\s*([^\]]*))?\]", re.I)
+ALL = re.compile(r"\[\s*ALL\s*\]", re.I)  # anywhere in the script: search unmarked sentences too
+MARKER = re.compile(r"\[\s*(B|MISSING|SKIP)\s*(?::\s*([^\]]*))?\]", re.I)
 SENTENCE_END = re.compile(r"[.!?…]+[\"'”’)\]*_]*(?=\s|$)")
 ABBREVIATION = re.compile(r"(?:\b(?:e\.g|i\.e|mr|mrs|ms|dr|vs|approx)|\b[A-Z])\.$", re.I)
 
@@ -92,6 +93,8 @@ def parse_script(text=None):
         text = SCRIPT.read_text() if SCRIPT.exists() else ""
     text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
     text = text.replace("\\[", "[").replace("\\]", "]").replace("\u2028", "\n")
+
+    text, search_all = ALL.subn("", text)
 
     raw, para = [], []
 
@@ -120,7 +123,7 @@ def parse_script(text=None):
             para.append(line)
     flush()
 
-    blocks, warnings, seen, number = [], [], {}, 0
+    blocks, warnings = [], []
     for kind, content in raw:
         if kind == "heading":
             blocks.append({"heading": content})
@@ -131,21 +134,29 @@ def parse_script(text=None):
             if marker and not chunk:
                 warnings.append(f"Marker {marker.group(0)} has no sentence after it")
             for i, s in enumerate(chunk):
-                item = {"text": s, "status": None}
+                item = {"text": s, "status": None, "comment": "", "auto": False}
                 if marker and i == 0:
-                    number += 1
-                    h = hashlib.sha1(re.sub(r"\W+", " ", s.lower()).strip().encode()).hexdigest()[:8]
-                    seen[h] = seen.get(h, 0) + 1
-                    item.update(
-                        status="missing" if marker.group(1).upper() == "MISSING" else "broll",
-                        comment=(marker.group(2) or "").strip(),
-                        number=number,
-                        id=h if seen[h] == 1 else f"{h}-{seen[h]}",
-                    )
+                    item["status"] = {"B": "broll", "MISSING": "missing", "SKIP": None}[marker.group(1).upper()]
+                    item["comment"] = (marker.group(2) or "").strip()
+                elif search_all:
+                    # Leave out [notes] and the words leading up to a marker inside a sentence.
+                    note = re.fullmatch(r"\[[^\]]*\][.!?]*", s)
+                    lead_in = m and i == len(chunk) - 1 and not SENTENCE_END.search(s)
+                    if not note and not lead_in and re.search(r"\w", s):
+                        item.update(status="broll", auto=True)
                 sentences.append(item)
             if m:
                 pos, marker = m.end(), m
         blocks.append({"sentences": sentences})
+    # Marked sentences get their ids first, so switching [ALL] on or off never changes them.
+    marked, seen = marked_sentences(blocks), {}
+    for s in sorted(marked, key=lambda s: s["auto"]):
+        h = hashlib.sha1(re.sub(r"\W+", " ", s["text"].lower()).strip().encode()).hexdigest()[:8]
+        seen[h] = seen.get(h, 0) + 1
+        s["id"] = h if seen[h] == 1 else f"{h}-{seen[h]}"
+    for n, s in enumerate(marked, 1):
+        s["number"] = n
+        s["label"] = str(n).zfill(max(2, len(str(len(marked)))))
     # Other [notes] are fine; only point out likely typos.
     for stray in re.findall(r"\[\s*(?:b[\s-]*roll|b\s|mis+\w*g)[^\]\n]*\]", MARKER.sub("", text), re.I):
         warnings.append(f"Looks like a marker but is not one: {stray}")

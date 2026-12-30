@@ -14,7 +14,7 @@ import re
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from common import (CANDIDATES, MISSING_SEEN, OUTPUT, QUERIES, identity, list_media, load_index, load_json,
+from common import (CANDIDATES, MISSING_SEEN, OUTPUT, PICKS, QUERIES, identity, list_media, load_index, load_json,
                     marked_sentences, parse_script, save_json, timecode, wanted_type)
 
 SHEETS = OUTPUT / "sheets"
@@ -79,7 +79,7 @@ def main():
 
     blocks, warnings = parse_script()
     marked = marked_sentences(blocks)
-    queries = load_json(QUERIES, {})
+    queries, picks = load_json(QUERIES, {}), load_json(PICKS, {})
     seen = seen_for_missing(marked)
     index = load_index()
     for w in warnings:
@@ -87,11 +87,15 @@ def main():
     for s in marked:
         new = [m for m in index if s["status"] == "broll" or m["identity"] not in seen[s["id"]]]
         s["pool"] = {m["identity"] for m in new}
-        state = "has shot ideas" if s["id"] in queries else "NEEDS SHOT IDEAS"
+        state = "NEEDS SHOT IDEAS" if s["id"] not in queries else "needs pick" if s["id"] not in picks else "done"
         if s["status"] == "missing" and not new:
             state += ", no new footage"
-        print(f"{s['number']:>2} {s['id']} [{s['status']}] {s['text']}"
+        print(f"{s['number']:>2} {s['id']} [{'all' if s['auto'] else s['status']}] {s['text']}"
               + (f"  // {s['comment']}" if s["comment"] else "") + f"  ({state})")
+    todo = sum(s["id"] not in picks and bool(s["pool"]) for s in marked)
+    if marked:
+        print(f"{len(marked)} sentences, {sum(s['auto'] for s in marked)} of them through [ALL]. {todo} still to pick, "
+              f"roughly {todo * 3.5:.0f}k tokens of images")
     if not marked:
         print("No marked sentences in script.md")
     if args.list or not marked:
@@ -120,7 +124,7 @@ def main():
         if not q or not s["pool"]:
             continue
         stamp = hashlib.sha1(json.dumps([q, s["comment"], version, sorted(s["pool"])]).encode()).hexdigest()
-        sheet = SHEETS / f"{s['number']:02d}_{s['id']}.jpg"
+        sheet = SHEETS / f"{s['id']}.jpg"  # no number: it changes when sentences are added
         old = results.get(s["id"])
         if old and old["stamp"] == stamp and not args.force and sheet.exists():
             print(f"{s['number']:>2} unchanged  {sheet}")
